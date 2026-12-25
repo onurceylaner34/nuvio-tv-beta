@@ -1,0 +1,344 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 5987ec8..1f6c2cb 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -137,3 +137,3 @@ android {
+     defaultConfig {
+-        applicationId = "com.nuvio.tv"
++        applicationId = "com.nuvio.tv.beta"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+@@ -181,4 +181,4 @@ android {
+         // In-app updater (GitHub Releases)
+-        buildConfigField("String", "GITHUB_OWNER", "\"NuvioMedia\"")
+-        buildConfigField("String", "GITHUB_REPO", "\"NuvioTV\"")
++        buildConfigField("String", "GITHUB_OWNER", "\"onurceylaner34\"")
++        buildConfigField("String", "GITHUB_REPO", "\"nuvio-tv-beta\"")
+     }
+@@ -252,4 +252,4 @@ android {
+         release {
+-            isMinifyEnabled = true
+-            isShrinkResources = true
++            isMinifyEnabled = false
++            isShrinkResources = false
+             proguardFiles(
+diff --git a/app/src/full/java/com/lagradost/cloudstream3/plugins/Plugin.kt b/app/src/full/java/com/lagradost/cloudstream3/plugins/Plugin.kt
+index 47057e2..2b3b254 100644
+--- a/app/src/full/java/com/lagradost/cloudstream3/plugins/Plugin.kt
++++ b/app/src/full/java/com/lagradost/cloudstream3/plugins/Plugin.kt
+@@ -47,7 +47,3 @@ open class Plugin {
+         _registeredMainAPIs.add(element)
+-        // Also register globally for extensions that access APIHolder directly
+         element.sourcePlugin = this.filename
+-        try {
+-            com.lagradost.cloudstream3.APIHolder.addPluginMapping(element)
+-        } catch (_: Exception) {}
+     }
+diff --git a/app/src/full/java/com/nuvio/tv/core/plugin/PluginManager.kt b/app/src/full/java/com/nuvio/tv/core/plugin/PluginManager.kt
+index 00a2dc6..975db01 100644
+--- a/app/src/full/java/com/nuvio/tv/core/plugin/PluginManager.kt
++++ b/app/src/full/java/com/nuvio/tv/core/plugin/PluginManager.kt
+@@ -803,5 +803,3 @@ class PluginManager @Inject constructor(
+         if (dexScraperIds.isNotEmpty()) {
+-            // Also load ALL dex scrapers from the same repos (not just enabled ones)
+-            // since extractors can live in any .cs3 file
+-            val allDexIds = scrapers.first()
++            val allDexIds = enabledScrapers.first()
+                 .filter { it.type == RepositoryType.EXTERNAL_DEX }
+@@ -888,3 +886,3 @@ class PluginManager @Inject constructor(
+         if (scrapers.none { it.type == RepositoryType.EXTERNAL_DEX }) return
+-        val allDexIds = this.scrapers.first()
++        val allDexIds = enabledScrapers.first()
+             .filter { it.type == RepositoryType.EXTERNAL_DEX }
+@@ -1091,3 +1089,3 @@ class PluginManager @Inject constructor(
+         if (scraper.type == RepositoryType.EXTERNAL_DEX) {
+-            val allDexIds = dataStore.scrapers.first()
++            val allDexIds = enabledScrapers.first()
+                 .filter { it.type == RepositoryType.EXTERNAL_DEX }
+@@ -1278,3 +1276,3 @@ class PluginManager @Inject constructor(
+ 
+-                        val file = externalExtensionLoader.downloadExtension(scraperId, plugin.url)
++                        val file = externalExtensionLoader.downloadExtension(scraperId, plugin.url, plugin.fileHash)
+                         if (file == null) {
+@@ -1300,3 +1298,4 @@ class PluginManager @Inject constructor(
+                             supportedTypes = supportedTypes,
+-                            enabled = existingScrapers.firstOrNull { it.id == scraperId }?.enabled ?: !repoDisabled,
++                            enabled = existingScrapers.firstOrNull { it.id == scraperId }?.enabled
++                                ?: (plugin.status == 1 && !repoDisabled),
+                             manifestEnabled = plugin.status == 1,
+diff --git a/app/src/full/java/com/nuvio/tv/core/plugin/cloudstream/ExternalExtensionLoader.kt b/app/src/full/java/com/nuvio/tv/core/plugin/cloudstream/ExternalExtensionLoader.kt
+index 461b977..43ac653 100644
+--- a/app/src/full/java/com/nuvio/tv/core/plugin/cloudstream/ExternalExtensionLoader.kt
++++ b/app/src/full/java/com/nuvio/tv/core/plugin/cloudstream/ExternalExtensionLoader.kt
+@@ -183,3 +183,21 @@ class ExternalExtensionLoader @Inject constructor(
+     /** Cache of loaded MainAPI instances by scraper ID */
+-    private val apiCache = ConcurrentHashMap<String, MainAPI>()
++    private val apiCache = ConcurrentHashMap<String, List<MainAPI>>()
++
++    @Synchronized
++    private fun cacheProviders(scraperId: String, providers: List<MainAPI>) {
++        if (providers.isEmpty() || apiCache.containsKey(scraperId)) return
++        providers.forEach { api ->
++            if (api !in APIHolder.allProviders) APIHolder.allProviders.add(api)
++            APIHolder.addPluginMapping(api)
++        }
++        apiCache[scraperId] = providers.toList()
++    }
++
++    @Synchronized
++    private fun removeProviders(scraperId: String) {
++        apiCache.remove(scraperId)?.forEach { api ->
++            APIHolder.allProviders.remove(api)
++            APIHolder.removePluginMapping(api)
++        }
++    }
+ 
+@@ -205,3 +223,7 @@ class ExternalExtensionLoader @Inject constructor(
+      */
+-    suspend fun downloadExtension(scraperId: String, downloadUrl: String): File? = withContext(Dispatchers.IO) {
++    suspend fun downloadExtension(
++        scraperId: String,
++        downloadUrl: String,
++        fileHash: String? = null
++    ): File? = withContext(Dispatchers.IO) {
+         com.nuvio.tv.core.runtime.PluginRuntimeHooks.ensureCloudstreamInitialized()
+@@ -229,2 +251,10 @@ class ExternalExtensionLoader @Inject constructor(
+                 val bytes = response.body?.bytes() ?: return@withContext null
++                if (fileHash != null && fileHash.startsWith("sha256-", ignoreCase = true)) {
++                    val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
++                    val actual = digest.joinToString("") { "%02x".format(it) }
++                    if (!actual.equals(fileHash.substringAfter('-'), ignoreCase = true)) {
++                        Log.e(TAG, "SHA-256 mismatch for $scraperId")
++                        return@withContext null
++                    }
++                }
+                 if (bytes.size > MAX_DEX_SIZE) {
+@@ -270,3 +300,3 @@ class ExternalExtensionLoader @Inject constructor(
+         // Check cache first
+-        apiCache[scraperId]?.let { return listOf(it) }
++        apiCache[scraperId]?.let { return it }
+         com.nuvio.tv.core.runtime.PluginRuntimeHooks.ensureCloudstreamInitialized()
+@@ -401,10 +431,3 @@ class ExternalExtensionLoader @Inject constructor(
+ 
+-            apis.forEach { api ->
+-                apiCache["$scraperId:${api.name}"] = api
+-            }
+-
+-            // Also cache the first API under the plain scraper ID
+-            if (apis.isNotEmpty()) {
+-                apiCache[scraperId] = apis.first()
+-            }
++            cacheProviders(scraperId, apis)
+ 
+@@ -429,9 +452,2 @@ class ExternalExtensionLoader @Inject constructor(
+      */
+-    fun getApi(scraperId: String): MainAPI? {
+-        return apiCache[scraperId] ?: run {
+-            val apis = loadExtension(scraperId)
+-            apis.firstOrNull()
+-        }
+-    }
+-
+     /**
+@@ -441,4 +457,4 @@ class ExternalExtensionLoader @Inject constructor(
+         apiCache[scraperId]?.let {
+-            diagnostics.addStep("MainAPI cached: ${it.name}")
+-            return listOf(it)
++            diagnostics.addStep("MainAPI cached: ${it.joinToString { api -> api.name }}")
++            return it
+         }
+@@ -561,8 +577,3 @@ class ExternalExtensionLoader @Inject constructor(
+ 
+-            apis.forEach { api ->
+-                apiCache["$scraperId:${api.name}"] = api
+-            }
+-            if (apis.isNotEmpty()) {
+-                apiCache[scraperId] = apis.first()
+-            }
++            cacheProviders(scraperId, apis)
+ 
+@@ -624,2 +635,3 @@ class ExternalExtensionLoader @Inject constructor(
+                     }
++                    cacheProviders(scraperId, plugin.registeredMainAPIs)
+                     if (plugin.registeredExtractorAPIs.isNotEmpty()) {
+@@ -663,3 +675,3 @@ class ExternalExtensionLoader @Inject constructor(
+     fun deleteExtension(scraperId: String) {
+-        apiCache.keys.filter { it.startsWith(scraperId) }.forEach { apiCache.remove(it) }
++        removeProviders(scraperId)
+         classLoaderCache.remove(scraperId)
+@@ -671,3 +683,3 @@ class ExternalExtensionLoader @Inject constructor(
+     fun evictCache(scraperId: String) {
+-        apiCache.keys.filter { it.startsWith(scraperId) }.forEach { apiCache.remove(it) }
++        removeProviders(scraperId)
+         classLoaderCache.remove(scraperId)
+diff --git a/app/src/full/java/com/nuvio/tv/core/plugin/cloudstream/ExternalExtensionRunner.kt b/app/src/full/java/com/nuvio/tv/core/plugin/cloudstream/ExternalExtensionRunner.kt
+index 4c1caaf..c3a78c1 100644
+--- a/app/src/full/java/com/nuvio/tv/core/plugin/cloudstream/ExternalExtensionRunner.kt
++++ b/app/src/full/java/com/nuvio/tv/core/plugin/cloudstream/ExternalExtensionRunner.kt
+@@ -44,3 +44,3 @@ private const val EXECUTION_TIMEOUT_MS = 120_000L
+ private const val LOADLINKS_TIMEOUT_MS = 60_000L
+-private const val MIN_TITLE_SIMILARITY = 0.5
++private const val MIN_TITLE_SIMILARITY = 0.65
+ private const val MAX_ALT_TITLES = 8
+@@ -58,4 +58,28 @@ class ExternalExtensionRunner @Inject constructor(
+     private val tmdbMetadataService: TmdbMetadataService,
+-    private val tmdbService: TmdbService
++    private val tmdbService: TmdbService,
++    private val metaRepository: com.nuvio.tv.domain.repository.MetaRepository
+ ) {
++    private suspend fun searchMetadata(tmdbId: String, mediaType: String): SearchMetadata? {
++        val type = if (mediaType == "movie") ContentType.MOVIE else ContentType.SERIES
++        val id = tmdbId.toIntOrNull()
++        val enrichment = if (id == null || tmdbService.apiKey().isBlank()) null
++            else tmdbMetadataService.fetchEnrichment(tmdbId, type)
++        val title = enrichment?.localizedTitle
++        if (!title.isNullOrBlank()) {
++            return SearchMetadata(title, enrichment.releaseInfo, enrichment.originalTitle, enrichment.alternativeTitles)
++        }
++        val imdbId = if (id == null) tmdbId else tmdbService.tmdbToImdb(id, mediaType)
++        val cached = listOfNotNull(imdbId, "tmdb:$tmdbId", tmdbId)
++            .firstNotNullOfOrNull { metaRepository.getCachedMeta(type.toApiString(), it) }
++            ?: return null
++        if (cached.name.isBlank()) return null
++        return SearchMetadata(cached.name, cached.releaseInfo, null, emptyList())
++    }
++
++    private data class SearchMetadata(
++        val localizedTitle: String,
++        val releaseInfo: String?,
++        val originalTitle: String?,
++        val alternativeTitles: List<String>
++    )
+     suspend fun execute(
+@@ -69,4 +93,4 @@ class ExternalExtensionRunner @Inject constructor(
+ 
+-        val api = extensionLoader.getApi(scraperId)
+-        if (api == null) {
++        val apis = extensionLoader.loadExtension(scraperId)
++        if (apis.isEmpty()) {
+             Log.e(TAG, "No API loaded for scraper: $scraperId")
+@@ -74,5 +98,12 @@ class ExternalExtensionRunner @Inject constructor(
+         }
++        apis.flatMap { api -> executeProvider(api, tmdbId, mediaType, season, episode) }
++    }
+ 
+-        try {
++    private suspend fun executeProvider(
++        api: MainAPI, tmdbId: String, mediaType: String, season: Int?, episode: Int?
++    ): List<LocalScraperResult> {
++        return try {
+             executeInternal(api, tmdbId, mediaType, season, episode)
++        } catch (e: kotlinx.coroutines.CancellationException) {
++            throw e
+         } catch (e: Exception) {
+@@ -151,4 +182,4 @@ class ExternalExtensionRunner @Inject constructor(
+ 
+-        diagnostics.addStep("Fetching TMDB metadata...")
+-        val enrichment = tmdbMetadataService.fetchEnrichment(tmdbId, contentType)
++        diagnostics.addStep("Fetching search metadata...")
++        val enrichment = searchMetadata(tmdbId, mediaType)
+         val movieName = enrichment?.localizedTitle
+@@ -209,9 +240,4 @@ class ExternalExtensionRunner @Inject constructor(
+     ): List<LocalScraperResult> {
+-        val contentType = when (mediaType.lowercase()) {
+-            "movie" -> ContentType.MOVIE
+-            else -> ContentType.SERIES
+-        }
+-
+-        diagnostics.addStep("Fetching TMDB metadata...")
+-        val enrichment = tmdbMetadataService.fetchEnrichment(tmdbId, contentType)
++        diagnostics.addStep("Fetching search metadata...")
++        val enrichment = searchMetadata(tmdbId, mediaType)
+         if (enrichment == null) {
+@@ -222,6 +248,2 @@ class ExternalExtensionRunner @Inject constructor(
+         val title = enrichment.localizedTitle
+-        if (title == null) {
+-            diagnostics.addStep("TMDB returned no title")
+-            return emptyList()
+-        }
+         val year = enrichment.releaseInfo?.take(4)?.toIntOrNull()
+@@ -376,3 +398,3 @@ class ExternalExtensionRunner @Inject constructor(
+     ): List<LocalScraperResult> {
+-        val tmdbIdInt = tmdbId.toIntOrNull()
++        val tmdbIdInt = tmdbId.toIntOrNull() ?: return emptyList()
+         val isMovie = mediaType.lowercase() == "movie"
+@@ -483,9 +505,5 @@ class ExternalExtensionRunner @Inject constructor(
+     ): List<LocalScraperResult> {
+-        val contentType = when (mediaType.lowercase()) {
+-            "movie" -> ContentType.MOVIE
+-            else -> ContentType.SERIES
+-        }
+-        val enrichment = tmdbMetadataService.fetchEnrichment(tmdbId, contentType)
++        val enrichment = searchMetadata(tmdbId, mediaType)
+         if (enrichment == null) {
+-            Log.e(TAG, "Failed to fetch TMDB enrichment for $tmdbId")
++            Log.e(TAG, "No search metadata for $tmdbId")
+             return emptyList()
+@@ -493,3 +511,3 @@ class ExternalExtensionRunner @Inject constructor(
+ 
+-        val title = enrichment.localizedTitle ?: return emptyList()
++        val title = enrichment.localizedTitle
+         val year = enrichment.releaseInfo?.take(4)?.toIntOrNull()
+@@ -657,3 +675,7 @@ class ExternalExtensionRunner @Inject constructor(
+                 val resultYear = getSearchResponseYear(result)
+-                val titleSimilarity = candidateTitles.maxOf { calculateSimilarity(result.name, it) }
++                val names = result.name.split(Regex("\\s+[â€“â€”|]\\s+"))
++                val titleSimilarity = candidateTitles.maxOf { title ->
++                    names.maxOf { calculateSimilarity(it, title) }
++                }
++                if (titleSimilarity < MIN_TITLE_SIMILARITY) return@mapNotNull null
+                 val isExactTitle = titleSimilarity >= 0.95
+@@ -688,3 +710,2 @@ class ExternalExtensionRunner @Inject constructor(
+             }
+-            .filter { it.second >= MIN_TITLE_SIMILARITY }
+             .maxByOrNull { it.second }
+diff --git a/app/src/full/java/com/nuvio/tv/updater/UpdatePreferences.kt b/app/src/full/java/com/nuvio/tv/updater/UpdatePreferences.kt
+index 9c45f69..8ba3724 100644
+--- a/app/src/full/java/com/nuvio/tv/updater/UpdatePreferences.kt
++++ b/app/src/full/java/com/nuvio/tv/updater/UpdatePreferences.kt
+@@ -63,3 +63,3 @@ class UpdatePreferences @Inject constructor(
+     val autoInstallEnabled: Flow<Boolean> = dataStore.data.map { prefs ->
+-        prefs[autoInstallEnabledKey] ?: false
++        prefs[autoInstallEnabledKey] ?: true
+     }
+diff --git a/app/src/main/java/com/nuvio/tv/core/tmdb/TmdbService.kt b/app/src/main/java/com/nuvio/tv/core/tmdb/TmdbService.kt
+index b04379f..ca7cc61 100644
+--- a/app/src/main/java/com/nuvio/tv/core/tmdb/TmdbService.kt
++++ b/app/src/main/java/com/nuvio/tv/core/tmdb/TmdbService.kt
+@@ -54,2 +54,3 @@ class TmdbService @Inject constructor(
+         val cacheKey = "$imdbId:$normalizedType"
++        if (TMDB_API_KEY.isBlank()) return@withContext imdbToTmdbCache[cacheKey]
+ 
+@@ -135,2 +136,3 @@ class TmdbService @Inject constructor(
+         val cacheKey = "$tmdbId:$normalizedType"
++        if (TMDB_API_KEY.isBlank()) return@withContext tmdbToImdbCache[cacheKey]
+ 
+diff --git a/app/src/main/java/com/nuvio/tv/data/repository/StreamRepositoryImpl.kt b/app/src/main/java/com/nuvio/tv/data/repository/StreamRepositoryImpl.kt
+index 8386972..1fb82b5 100644
+--- a/app/src/main/java/com/nuvio/tv/data/repository/StreamRepositoryImpl.kt
++++ b/app/src/main/java/com/nuvio/tv/data/repository/StreamRepositoryImpl.kt
+@@ -553,2 +553,6 @@ class StreamRepositoryImpl @Inject constructor(
+ 
++        val imdbId = videoId.substringBefore(':').substringBefore('/')
++        if (imdbId.matches(Regex("tt[0-9]+"))) {
++            return PluginRequest(id = imdbId, mediaType = normalizeTmdbPluginType(type), source = "IMDB")
++        }
+         if (!videoId.canRunLocalPlugins()) return null
+diff --git a/app/src/main/java/com/nuvio/tv/domain/model/Plugin.kt b/app/src/main/java/com/nuvio/tv/domain/model/Plugin.kt
+index db7ca1f..5efd73b 100644
+--- a/app/src/main/java/com/nuvio/tv/domain/model/Plugin.kt
++++ b/app/src/main/java/com/nuvio/tv/domain/model/Plugin.kt
+@@ -141,2 +141,3 @@ data class ExternalPluginEntry(
+     val apiVersion: Int = 1,
++    val fileHash: String? = null,
+     val status: Int = 1,
+diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
+index c67ebc1..a27a18d 100644
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -32,4 +32,4 @@ markdownRenderer = "0.33.0"
+ nanohttpd = "2.3.1"
+-cloudstream = "v4.7.0"
+-nicehttp = "0.4.16"
++cloudstream = "v4.8.0"
++nicehttp = "0.4.18"
+ conscrypt = { strictly = "2.5.2" }

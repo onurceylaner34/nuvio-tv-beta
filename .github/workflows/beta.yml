@@ -1,0 +1,102 @@
+name: NuvioTV beta
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 */6 * * *'
+permissions:
+  contents: read
+concurrency: beta-release
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      upstream: ${{ steps.version.outputs.upstream }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          upstream=$(gh api repos/NuvioMedia/NuvioTV/releases --jq '[.[] | select(.prerelease and (.tag_name | test("^[0-9]+\\.[0-9]+\\.[0-9]+-beta\\.[0-9]+$")))][0].tag_name')
+          [[ "$upstream" =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]
+          tag="$upstream.2"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+  build:
+    needs: check
+    if: needs.check.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: NuvioMedia/NuvioTV
+          ref: refs/tags/${{ needs.check.outputs.upstream }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Apply compatibility patch
+        env:
+          UPSTREAM: ${{ needs.check.outputs.upstream }}
+          VERSION: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd source
+          git apply --check ../compat.patch
+          git apply ../compat.patch
+          python3 ../version.py
+          chmod +x gradlew
+      - name: Build universal APK
+        working-directory: source
+        env:
+          CI_USE_DEBUG_SIGNING: 'true'
+        run: |
+          ./gradlew :app:assembleFullRelease --max-workers=2 --stacktrace
+          cp app/build/outputs/apk/full/release/app-full-universal-release.apk ../candidate.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate
+          path: candidate.apk
+          compression-level: 0
+          retention-days: 1
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate
+      - name: Verify and sign
+        env:
+          VERSION: ${{ needs.check.outputs.tag }}
+          SIGNING_P12: ${{ secrets.SIGNING_P12 }}
+          SIGNING_PASS: ${{ secrets.SIGNING_PASS }}
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          apk=app-full-universal-release.apk
+          identity=$("$tools/aapt" dump badging candidate.apk | sed -n '1p')
+          [[ "$identity" == *"name='com.nuvio.tv.beta'"* && "$identity" == *"versionName='$VERSION'"* ]]
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf %s "$SIGNING_P12" | base64 -d > "$key"
+          "$tools/apksigner" sign --ks "$key" --ks-key-alias beta --ks-pass env:SIGNING_PASS --out "$apk" candidate.apk
+          "$tools/apksigner" verify "$apk"
+      - name: Publish verified APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.tag }}
+          UPSTREAM: ${{ needs.check.outputs.upstream }}
+        run: |
+          gh release create "$VERSION" app-full-universal-release.apk --repo "$GITHUB_REPOSITORY" --prerelease --title "$VERSION" --notes "NuvioTV $UPSTREAM • Cloudstream compatibility • com.nuvio.tv.beta"
